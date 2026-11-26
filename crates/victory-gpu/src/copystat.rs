@@ -439,16 +439,71 @@ fn big_blocks() -> String {
     if text.is_empty() { "none".into() } else { text.join(", ") }
 }
 
-/// The system's allocator with every block counted in [`OWN`] (two atomic
-/// additions per allocation and per release: diagnostics builds only).
+/// The system's allocator, or mimalloc with `VICTORY_MIMALLOC=1`, with
+/// every block counted in [`OWN`] (two atomic additions per allocation and
+/// per release).
+///
+/// Why mimalloc: in the profile of run 20261126-174112 (city, Series S) the
+/// submitting thread spent ~12 % of its time in the Windows heap, spread
+/// over 30-odd places of under 2 % each, and the title's audio thread 11 %
+/// (`apu::process`); all of them share the process heap's lock. mimalloc
+/// keeps free lists per thread.
 struct Counting;
+
+/// Which allocator [`Counting`] passes to: 0 not decided yet, 1 the
+/// system's, 2 mimalloc. Decided at the first allocation of the process,
+/// before any block exists, so every block is released by the allocator
+/// that made it.
+static WHICH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether `VICTORY_MIMALLOC=1`: read without allocating (this runs inside
+/// the allocator).
+#[inline]
+fn mimalloc_on() -> bool {
+    match WHICH.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = mimalloc_asked();
+            // Two threads that come here first read the same variable.
+            WHICH.store(if on { 2 } else { 1 }, Relaxed);
+            on
+        }
+    }
+}
+
+#[cfg(windows)]
+fn mimalloc_asked() -> bool {
+    use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
+    let name: [u16; 16] = {
+        let mut n = [0u16; 16];
+        for (i, b) in b"VICTORY_MIMALLOC".iter().enumerate() {
+            n[i] = u16::from(*b);
+        }
+        n
+    };
+    let mut z = [0u16; 17];
+    z[..16].copy_from_slice(&name);
+    let mut value = [0u16; 4];
+    // SAFETY: a NUL-terminated name and a buffer of the length passed.
+    let n = unsafe { GetEnvironmentVariableW(z.as_ptr(), value.as_mut_ptr(), value.len() as u32) };
+    n == 1 && value[0] == u16::from(b'1')
+}
+
+#[cfg(not(windows))]
+fn mimalloc_asked() -> bool {
+    false
+}
+
+#[cfg(windows)]
+static MI: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 // SAFETY: every call goes to the system's allocator unchanged; only
 // counters are kept beside it.
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc(layout) };
+        let at = unsafe { if mimalloc_on() { mi().alloc(layout) } else { std::alloc::System.alloc(layout) } };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -458,7 +513,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        let at = unsafe { if mimalloc_on() { mi().alloc_zeroed(layout) } else { std::alloc::System.alloc_zeroed(layout) } };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -470,12 +525,18 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         own(layout.size(), false);
         big(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
-        unsafe { std::alloc::System.dealloc(at, layout) };
+        unsafe {
+            if mimalloc_on() {
+                mi().dealloc(at, layout);
+            } else {
+                std::alloc::System.dealloc(at, layout);
+            }
+        }
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
+        let moved = unsafe { if mimalloc_on() { mi().realloc(at, layout, size) } else { std::alloc::System.realloc(at, layout, size) } };
         if !moved.is_null() {
             own(layout.size(), false);
             own(size, true);
@@ -484,6 +545,19 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         }
         moved
     }
+}
+
+/// mimalloc, or the system's allocator where there is none.
+#[cfg(windows)]
+#[inline]
+fn mi() -> &'static impl std::alloc::GlobalAlloc {
+    &MI
+}
+
+#[cfg(not(windows))]
+#[inline]
+fn mi() -> &'static impl std::alloc::GlobalAlloc {
+    &std::alloc::System
 }
 
 #[global_allocator]
@@ -907,12 +981,13 @@ fn log_memory() {
         mb(windows[2]),
     );
     tracing::info!(
-        "memory: {:.0} MB private ({:.0} MB of it in memory; the PC has {:.0} MB free and {:.0} MB \
+        "memory ({}): {:.0} MB private ({:.0} MB of it in memory; the PC has {:.0} MB free and {:.0} MB \
          left to commit); host copies of title memory: {} alive {:.0} MB, of them {} windows \
          outside buffers {:.0} MB; snapshot buffers kept: {} reserving {:.0} MB; staging of \
          textures: {} alive {:.0} MB, {} kept by their texture; host textures: {} alive {:.0} MB, \
          {} placed in title memory; made so far: {} upload buffers {:.0} MB, {} shared buffers \
          {:.0} MB, {} card buffers {:.0} MB",
+        if mimalloc_on() { "mimalloc, VICTORY_MIMALLOC=1" } else { "the system's heap" },
         mb(private),
         mb(working),
         mb(free),
