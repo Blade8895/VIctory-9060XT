@@ -43,6 +43,12 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    /// What first uses have waited for it in all frames together, in µs,
+    /// and whether they no longer wait ([`give_up_after`]).
+    waited_us: AtomicU64,
+    given_up: AtomicBool,
+    /// When a worker (or a caller) began making it.
+    began: OnceLock<Instant>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -68,6 +74,9 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            waited_us: AtomicU64::new(0),
+            given_up: AtomicBool::new(false),
+            began: OnceLock::new(),
         }
     }
 
@@ -78,7 +87,7 @@ impl Pending {
     fn make(&self) {
         self.made.get_or_init(|| {
             let _building = crate::timeline::span("pipeline: build a host pipeline");
-            let began = Instant::now();
+            let began = *self.began.get_or_init(Instant::now);
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
@@ -188,6 +197,33 @@ pub(crate) fn early(p: &Arc<Pending>) {
     }
 }
 
+/// How long first uses may wait for one pipeline over all frames together
+/// before they stop waiting for it (`VICTORY_PIPELINE_GIVE_UP_MS`, 2 s; 0:
+/// no end, as before). Its draws are dropped until a worker has made it, as
+/// past a frame's budget. On an RX 9060 XT one pipeline stayed "being made"
+/// for the whole run: every frame spent its whole budget on it (run
+/// 20261126-151333: 500 ms a frame, 280 ms frames; run 151956 with
+/// `VICTORY_PIPELINE_WAIT_MS=30`: still 30 ms a frame on the recording
+/// threads). Passes over the screen keep their own longer budget.
+fn give_up_after() -> Duration {
+    static AFTER: OnceLock<Duration> = OnceLock::new();
+    *AFTER.get_or_init(|| {
+        let millis = std::env::var("VICTORY_PIPELINE_GIVE_UP_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2_000);
+        Duration::from_millis(millis)
+    })
+}
+
+/// Counts `waited` against `p`; whether first uses stop waiting for it now
+/// (once: `p` is not made and has been waited for `after` in all).
+fn note_waited(p: &Pending, waited: Duration, after: Duration) -> bool {
+    let waited = waited.as_micros() as u64;
+    let total = p.waited_us.fetch_add(waited, Ordering::Relaxed) + waited;
+    !after.is_zero()
+        && p.made.get().is_none()
+        && total >= after.as_micros() as u64
+        && !p.given_up.swap(true, Ordering::Relaxed)
+}
+
 /// Whether the frame's budget is one for all threads together: a thread
 /// that waits takes what is left of it and gives back what it did not
 /// use. Counted only when a wait had ended, the budget was one per thread:
@@ -205,7 +241,7 @@ fn shared_budget() -> bool {
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
     let budget = if screen { screen_budget() } else { wait_budget() };
-    if budget.is_zero() {
+    if budget.is_zero() || (!screen && p.given_up.load(Ordering::Relaxed)) {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
@@ -241,6 +277,18 @@ fn wait(p: &Pending, frame: u64) {
     drop(held);
     let waited = started.elapsed().min(left);
     waiting.end();
+    if !screen && note_waited(p, waited, give_up_after()) {
+        let making_ms = p.began.get().map(|b| b.elapsed().as_millis() as u64);
+        tracing::warn!(
+            waited_ms = p.waited_us.load(Ordering::Relaxed) / 1000,
+            making_ms,
+            key = %p.key,
+            shaders = %hashes(p),
+            "a host pipeline is still not made: first uses no longer wait for it, its draws are dropped until it is              (VICTORY_PIPELINE_GIVE_UP_MS; VICTORY_SKIP_PIPELINES=<a hash> leaves it out)"
+        );
+        // Made a slow one, so that the next run starts it beside the others.
+        super::library::note_time(&p.key, making_ms.unwrap_or(0).max(super::library::SLOW_MS));
+    }
     if screen && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
@@ -519,6 +567,28 @@ mod tests {
         assert!(ready(&p).is_none());
         assert!(p.made.get().is_none());
         assert!(super::super::library::wanted_early(&p.key));
+    }
+
+    /// A pipeline that is never made is waited for until `after` in all,
+    /// then no more; one made in time is never given up.
+    #[test]
+    fn first_uses_stop_waiting_for_a_pipeline_that_is_never_made() {
+        let after = Duration::from_millis(100);
+        let stuck = Pending::new(Vec::new(), None);
+        for _ in 0..3 {
+            assert!(!note_waited(&stuck, Duration::from_millis(30), after));
+        }
+        assert!(note_waited(&stuck, Duration::from_millis(30), after));
+        assert!(stuck.given_up.load(Ordering::Relaxed));
+        // Said once.
+        assert!(!note_waited(&stuck, Duration::from_millis(30), after));
+
+        let made = Pending::new(Vec::new(), None);
+        made.make();
+        assert!(!note_waited(&made, Duration::from_secs(1), after));
+        // 0: no end.
+        let never = Pending::new(Vec::new(), None);
+        assert!(!note_waited(&never, Duration::from_secs(60), Duration::ZERO));
     }
 
     #[test]
