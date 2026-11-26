@@ -1355,6 +1355,22 @@ fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
 }
 
 #[cfg(test)]
+mod wide_thread_tests {
+    use super::wide_thread_count;
+
+    #[test]
+    fn wide_threads_follow_the_processors_and_the_switch() {
+        assert_eq!(wide_thread_count(None, 4), 2);
+        assert_eq!(wide_thread_count(None, 16), 4);
+        assert_eq!(wide_thread_count(None, 24), 6);
+        assert_eq!(wide_thread_count(None, 64), 6);
+        assert_eq!(wide_thread_count(Some(0), 16), 1);
+        assert_eq!(wide_thread_count(Some(8), 16), 8);
+        assert_eq!(wide_thread_count(Some(99), 16), 16);
+    }
+}
+
+#[cfg(test)]
 mod difference_tests {
     use super::{first_difference, last_difference};
 
@@ -1490,9 +1506,27 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`]: `VICTORY_WIDE_THREADS` (1 to 16),
+/// else a quarter of the logical processors, 2 to 6. A submission's
+/// refreshes run on them and on the submitting thread: on a Ryzen 7 9800X3D
+/// (16 logical) that is 4 beside it, where the 12900K had 6; ~25 ms of
+/// refreshing a frame took 8.3 ms on the clock in the city (run 161325).
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let asked = std::env::var("VICTORY_WIDE_THREADS").ok().and_then(|v| v.trim().parse().ok());
+        let threads = wide_thread_count(asked, std::thread::available_parallelism().map_or(16, |n| n.get()));
+        tracing::info!(threads, "threads beside the submitting one (VICTORY_WIDE_THREADS)");
+        threads
+    })
+}
+
+/// [`wide_threads`] for `asked` and `processors`.
+fn wide_thread_count(asked: Option<usize>, processors: usize) -> usize {
+    match asked {
+        Some(n) => n.clamp(1, 16),
+        None => (processors / 4).clamp(2, 6),
+    }
 }
 
 fn workers() -> &'static Workers {
@@ -2103,6 +2137,71 @@ fn send_changed() -> bool {
 /// card's memory ([`send_changed`]): bytes compared, those of pages that
 /// held the same, bytes to go up, and the runs they are.
 static SEND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Where a copy's refresh ([`Shadow::update`]) spends its time, on all
+/// threads, since the last frame-rate line: ns, and bytes or how many
+/// ([`US_ASK`] and on).
+#[cfg(feature = "diagnostics")]
+static UPDATE_SPLIT: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
+/// The write watch or the guards asked what was written (ns, askings).
+#[cfg(feature = "diagnostics")]
+pub(crate) const US_ASK: usize = 0;
+#[cfg(feature = "diagnostics")]
+pub(crate) const US_ASK_N: usize = 1;
+/// Whether the range is guarded.
+#[cfg(feature = "diagnostics")]
+pub(crate) const US_GUARDED: usize = 2;
+/// Of the copy's notes, which pages are stale (with the wait for its lock).
+#[cfg(feature = "diagnostics")]
+pub(crate) const US_PLAN: usize = 3;
+/// Those pages taken (ns, bytes; how many on several threads).
+#[cfg(feature = "diagnostics")]
+pub(crate) const US_TAKE: usize = 4;
+#[cfg(feature = "diagnostics")]
+pub(crate) const US_TAKE_WIDE: usize = 6;
+/// Of the taking: read and compared with what the card has (ns, bytes),
+/// copied as they are (ns, bytes), compared with what landed (ns, bytes).
+#[cfg(feature = "diagnostics")]
+pub(crate) const US_COMPARED: usize = 7;
+#[cfg(feature = "diagnostics")]
+pub(crate) const US_COPIED: usize = 9;
+#[cfg(feature = "diagnostics")]
+pub(crate) const US_LANDED: usize = 11;
+/// Not watched: copied whole (ns, bytes).
+#[cfg(feature = "diagnostics")]
+pub(crate) const US_WHOLE: usize = 13;
+/// Refreshes cut around ranges shaders are writing.
+#[cfg(feature = "diagnostics")]
+pub(crate) const US_AROUND: usize = 15;
+/// Why bytes are taken (bytes, cut to the range): pages wholly in the range
+/// the copy never held; pages only partly in it, which are never noted and
+/// so taken at every refresh unless a range that holds them was taken
+/// whole; pages held before and written since, as pages and as the parts
+/// of 4 KiB taken of them; of those pages, how many, and how many with no
+/// parts known (all 16 taken: what the guards answer).
+#[cfg(feature = "diagnostics")]
+pub(crate) const US_NEW: usize = 16;
+#[cfg(feature = "diagnostics")]
+pub(crate) const US_PARTIAL: usize = 17;
+#[cfg(feature = "diagnostics")]
+pub(crate) const US_AGAIN: usize = 18;
+#[cfg(feature = "diagnostics")]
+pub(crate) const US_AGAIN_TAKEN: usize = 19;
+#[cfg(feature = "diagnostics")]
+pub(crate) const US_AGAIN_N: usize = 20;
+#[cfg(feature = "diagnostics")]
+pub(crate) const US_AGAIN_WHOLE_N: usize = 21;
+
+#[cfg(feature = "diagnostics")]
+fn update_add(i: usize, n: u64) {
+    UPDATE_SPLIT[i].fetch_add(n, Ordering::Relaxed);
+}
+
+/// [`UPDATE_SPLIT`] since the last call.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn update_split() -> [u64; 22] {
+    std::array::from_fn(|i| UPDATE_SPLIT[i].swap(0, Ordering::Relaxed))
+}
 
 /// [`SEND`], taken.
 #[cfg(feature = "diagnostics")]
@@ -3962,6 +4061,8 @@ impl Shadow {
             .filter(|&(a, e)| a < to && e > from)
             .collect();
         if !busy.is_empty() {
+            #[cfg(feature = "diagnostics")]
+            update_add(US_AROUND, 1);
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
             // gaps whole cost ~1 s per frame).
@@ -4022,9 +4123,21 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            #[cfg(feature = "diagnostics")]
+            let asking = std::time::Instant::now();
+            let asked = crate::watch::writes(from, to, true);
+            #[cfg(feature = "diagnostics")]
+            {
+                update_add(US_ASK, asking.elapsed().as_nanos() as u64);
+                update_add(US_ASK_N, 1);
+            }
+            if let Some((now, written)) = asked {
+                #[cfg(feature = "diagnostics")]
+                let looking = std::time::Instant::now();
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
+                #[cfg(feature = "diagnostics")]
+                update_add(US_GUARDED, looking.elapsed().as_nanos() as u64);
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
                 let copied = self.copy_stale(from, to, now, &written);
                 self.refresh_check(from, to);
@@ -4044,7 +4157,11 @@ impl Shadow {
         let started = std::time::Instant::now();
         self.copy(from, to);
         #[cfg(feature = "diagnostics")]
-        crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
+        {
+            crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
+            update_add(US_WHOLE, started.elapsed().as_nanos() as u64);
+            update_add(US_WHOLE + 1, (to - from) as u64);
+        }
         to - from
     }
 
@@ -4109,6 +4226,8 @@ impl Shadow {
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+        #[cfg(feature = "diagnostics")]
+        let planning = std::time::Instant::now();
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
@@ -4133,6 +4252,22 @@ impl Shadow {
             let at = &mut copied[page - base];
             let taken = (*at).max(ranged);
             if taken == 0 || write > taken {
+                #[cfg(feature = "diagnostics")]
+                {
+                    let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+                    let bytes = (((page + 1) * PAGE).min(to) - (page * PAGE).max(from)) as u64;
+                    let whole = (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to;
+                    update_add(
+                        if taken != 0 {
+                            US_AGAIN
+                        } else if whole {
+                            US_NEW
+                        } else {
+                            US_PARTIAL
+                        },
+                        bytes,
+                    );
+                }
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -4159,8 +4294,25 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        let parts = crate::watch::parts_written(&again_at);
+        let runs = by_parts(runs, &again_at, &parts);
+        #[cfg(feature = "diagnostics")]
+        {
+            update_add(US_AGAIN_TAKEN, runs.iter().filter(|r| r.2).map(|r| (r.1 - r.0) as u64).sum());
+            update_add(US_AGAIN_N, parts.len() as u64);
+            update_add(US_AGAIN_WHOLE_N, parts.iter().filter(|&&p| p == u16::MAX).count() as u64);
+        }
+        #[cfg(feature = "diagnostics")]
+        let taking = {
+            update_add(US_PLAN, planning.elapsed().as_nanos() as u64);
+            std::time::Instant::now()
+        };
         let bytes = self.take_all(runs);
+        #[cfg(feature = "diagnostics")]
+        {
+            update_add(US_TAKE, taking.elapsed().as_nanos() as u64);
+            update_add(US_TAKE + 1, bytes as u64); // (US_TAKE + 1: its bytes)
+        }
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
@@ -4185,6 +4337,8 @@ impl Shadow {
             }
             return bytes;
         }
+        #[cfg(feature = "diagnostics")]
+        update_add(US_TAKE_WIDE, 1);
         let mut parts = Vec::with_capacity(bytes / PART + runs.len());
         for (from, to, known) in runs {
             let mut at = from;
@@ -4286,15 +4440,28 @@ impl Shadow {
     /// Copies title memory `[from, to)` (inside the buffer) into the copy;
     /// `known`: the copy held it before ([`send_changed`]).
     fn take(&self, from: usize, to: usize, known: bool) -> usize {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let counted = |at: usize, bytes: usize| {
+            update_add(at, started.elapsed().as_nanos() as u64);
+            update_add(at + 1, bytes as u64);
+        };
         thread_local! {
             /// A page of title memory, as read.
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
-                return self.take_landed(from, to);
+                let bytes = self.take_landed(from, to);
+                #[cfg(feature = "diagnostics")]
+                counted(US_LANDED, bytes);
+                return bytes;
             }
-            return self.copy(from, to);
+            let bytes = self.copy(from, to);
+            #[cfg(feature = "diagnostics")]
+            counted(US_COPIED, to - from);
+            return bytes;
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
@@ -4330,6 +4497,8 @@ impl Shadow {
                 at += n;
             }
         });
+        #[cfg(feature = "diagnostics")]
+        counted(US_COMPARED, to - from);
         to - from
     }
 

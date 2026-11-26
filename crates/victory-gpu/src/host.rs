@@ -7694,6 +7694,36 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 #[cfg(feature = "diagnostics")]
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Where the refreshes in front of a submission's steps
+/// ([`Batch::refresh_spans`]) spend their time, since the last frame-rate
+/// line, in ns unless said: on the submitting thread the gathering of the
+/// steps, the checks done there, and the wait for the threads beside; on
+/// all threads the textures, the checks that found nothing to copy (and
+/// how many), the refreshes that went on to ask or copy (and how many, and
+/// their bytes); and the longest single piece of each flush, summed.
+#[cfg(feature = "diagnostics")]
+static REFRESH_SPLIT: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+#[cfg(feature = "diagnostics")]
+const RS_GATHER: usize = 0;
+#[cfg(feature = "diagnostics")]
+const RS_HERE: usize = 1;
+#[cfg(feature = "diagnostics")]
+const RS_WIDE: usize = 2;
+#[cfg(feature = "diagnostics")]
+const RS_TEXTURES: usize = 3;
+#[cfg(feature = "diagnostics")]
+const RS_NOTHING: usize = 4;
+#[cfg(feature = "diagnostics")]
+const RS_NOTHING_N: usize = 5;
+#[cfg(feature = "diagnostics")]
+const RS_UPDATE: usize = 6;
+#[cfg(feature = "diagnostics")]
+const RS_UPDATE_N: usize = 7;
+#[cfg(feature = "diagnostics")]
+const RS_LONGEST: usize = 8;
+#[cfg(feature = "diagnostics")]
+const RS_BYTES: usize = 9;
+
 /// Counts into [`SPLIT`].
 #[cfg(feature = "diagnostics")]
 struct Split(std::cell::Cell<std::time::Instant>);
@@ -7780,6 +7810,55 @@ fn split_line(frames: f64) {
         s[2] / 1048576.0,
         s[3],
     );
+    let r: Vec<f64> = REFRESH_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "refreshes in front per frame, the submitting thread: {:.1} ms gathering the steps, {:.1} checking here, {:.1} waiting for          the threads beside; on all threads: textures {:.1} ms, checks that found nothing {:.1} ms ({:.0}), refreshes that asked or          copied {:.1} ms ({:.0}, {:.1} MB); the longest piece of each flush {:.1} ms in all",
+        r[RS_GATHER] / 1e6,
+        r[RS_HERE] / 1e6,
+        r[RS_WIDE] / 1e6,
+        r[RS_TEXTURES] / 1e6,
+        r[RS_NOTHING] / 1e6,
+        r[RS_NOTHING_N],
+        r[RS_UPDATE] / 1e6,
+        r[RS_UPDATE_N],
+        r[RS_BYTES] / 1048576.0,
+        r[RS_LONGEST] / 1e6,
+    );
+    {
+        use crate::shadow::*;
+        let u: Vec<f64> = update_split().iter().map(|&n| n as f64 / frames).collect();
+        let (ms, mb) = (|i: usize| u[i] / 1e6, |i: usize| u[i] / 1048576.0);
+        tracing::info!(
+            "a copy's refresh per frame, all refreshes, all threads: asking what was written {:.1} ms ({:.0} askings), whether \
+             guarded {:.1}, which pages are stale {:.1}, taking them {:.1} ms ({:.1} MB, {:.0} of them on several threads); of the \
+             taking: read and compared with the card's {:.1} ms ({:.1} MB), copied as they are {:.1} ms ({:.1} MB), compared with \
+             what landed {:.1} ms ({:.1} MB); not watched, copied whole {:.1} ms ({:.1} MB); {:.0} cut around shaders' ranges; \
+             why taken: pages never held {:.1} MB, pages only partly in the range {:.1} MB, pages held and written since {:.1} MB \
+             ({:.0} pages, {:.0} of them with no parts known) of which {:.1} MB taken by their parts of 4 KiB",
+            ms(US_ASK),
+            u[US_ASK_N],
+            ms(US_GUARDED),
+            ms(US_PLAN),
+            ms(US_TAKE),
+            mb(US_TAKE + 1),
+            u[US_TAKE_WIDE],
+            ms(US_COMPARED),
+            mb(US_COMPARED + 1),
+            ms(US_COPIED),
+            mb(US_COPIED + 1),
+            ms(US_LANDED),
+            mb(US_LANDED + 1),
+            ms(US_WHOLE),
+            mb(US_WHOLE + 1),
+            u[US_AROUND],
+            mb(US_NEW),
+            mb(US_PARTIAL),
+            mb(US_AGAIN),
+            u[US_AGAIN_N],
+            u[US_AGAIN_WHOLE_N],
+            mb(US_AGAIN_TAKEN),
+        );
+    }
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
          first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close",
@@ -8307,8 +8386,8 @@ impl Batch {
         }
     }
 
-    /// Brings `[from, to)` of a copy up to date, timed.
-    fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
+    /// Brings `[from, to)` of a copy up to date, timed; the bytes copied.
+    fn update(shadow: &crate::shadow::Shadow, from: usize, to: usize) -> usize {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
@@ -8317,6 +8396,7 @@ impl Batch {
         crate::copystat::range(from, to - from, us, 0);
         PREPARING[0].fetch_add(us, Ordering::Relaxed);
         PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
+        copied
     }
 
     /// Whether `staging` is still to be refreshed in this submission (and
@@ -8336,6 +8416,10 @@ impl Batch {
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
     /// submission beginning at each of `parts`.
     fn refresh_front(&mut self, runs: &[&HostList], parts: &[usize]) {
+        #[cfg(feature = "diagnostics")]
+        let gathering = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        let gathered = || REFRESH_SPLIT[RS_GATHER].fetch_add(gathering.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let mut planning = crate::timeline::span("refreshes in front: the steps gathered");
         let mut due = Vec::new();
         // Renderer port #6: each list's part made on the threads beside, and
@@ -8374,6 +8458,8 @@ impl Batch {
                 }
             }
             let spans = join_fronts(&fronts, parts);
+            #[cfg(feature = "diagnostics")]
+            gathered();
             self.refresh_spans(spans, due, planning);
             return;
         }
@@ -8409,6 +8495,8 @@ impl Batch {
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.remove(&key)?, from, to)))
             .collect();
+        #[cfg(feature = "diagnostics")]
+        gathered();
         self.refresh_spans(spans, due, planning);
     }
 
@@ -8442,10 +8530,13 @@ impl Batch {
         if !many {
             let _known = crate::timeline::span("refreshes in front: those known to copy nothing");
             #[cfg(feature = "diagnostics")]
-            let all = spans.len();
+            let (all, here) = (spans.len(), std::time::Instant::now());
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
             #[cfg(feature = "diagnostics")]
-            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+            {
+                FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+                REFRESH_SPLIT[RS_HERE].fetch_add(here.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
         }
         let ahead = spans.len() > 1;
         if ahead {
@@ -8454,20 +8545,50 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        let (wide, longest) = (std::time::Instant::now(), std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)));
+        #[cfg(feature = "diagnostics")]
+        let longest_of_pieces = longest.clone();
         crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+            #[cfg(feature = "diagnostics")]
+            let piece = std::time::Instant::now();
+            #[cfg(feature = "diagnostics")]
+            let counted = |at: usize, n: Option<usize>| {
+                let ns = piece.elapsed().as_nanos() as u64;
+                REFRESH_SPLIT[at].fetch_add(ns, Ordering::Relaxed);
+                if let Some(n) = n {
+                    REFRESH_SPLIT[n].fetch_add(1, Ordering::Relaxed);
+                }
+                longest_of_pieces.fetch_max(ns, Ordering::Relaxed);
+            };
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
                 due[i].refresh();
+                #[cfg(feature = "diagnostics")]
+                counted(RS_TEXTURES, None);
                 return;
             };
             let (shadow, from, to) = &spans[i];
             if many && shadow.nothing_new(*from, *to - *from) {
                 #[cfg(feature = "diagnostics")]
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                {
+                    FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                    counted(RS_NOTHING, Some(RS_NOTHING_N));
+                }
                 return;
             }
-            Self::update(shadow, *from, *to);
+            let _copied = Self::update(shadow, *from, *to);
+            #[cfg(feature = "diagnostics")]
+            {
+                REFRESH_SPLIT[RS_BYTES].fetch_add(_copied as u64, Ordering::Relaxed);
+                counted(RS_UPDATE, Some(RS_UPDATE_N));
+            }
         });
+        #[cfg(feature = "diagnostics")]
+        {
+            REFRESH_SPLIT[RS_WIDE].fetch_add(wide.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            REFRESH_SPLIT[RS_LONGEST].fetch_add(longest.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
         if ahead {
             crate::watch::ask_ahead_done();
         }
@@ -8646,7 +8767,9 @@ impl Batch {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes
                     .drain(..)
-                    .map(|(shadow, from, to)| Box::new(move || Self::update(&shadow, from, to)) as Box<dyn FnOnce() + Send>)
+                    .map(|(shadow, from, to)| Box::new(move || {
+                        Self::update(&shadow, from, to);
+                    }) as Box<dyn FnOnce() + Send>)
                     .collect();
                 crate::shadow::wide_run(jobs);
             }

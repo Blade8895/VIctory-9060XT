@@ -1504,6 +1504,149 @@ pub(crate) fn port_guard() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_PORT_GUARD").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// Renderer port #8 (`VICTORY_PORT_STREAM=1`, off by default; meant with
+/// port #6): what the title's streaming tells the guards no longer takes
+/// their lock alone. A kernel read into title memory ([`kernel_writing`],
+/// its end, [`writing`]) and a view mapped or unmapped
+/// ([`title_memory_remapped`], [`title_memory_unmapping`]) took it alone a
+/// few hundred times a frame for some microseconds each; but each such
+/// taking waited for every holder of the shared lock to finish (refreshes
+/// that change protections for up to a millisecond), and while it waited
+/// no thread got the lock shared: held alone 0.35 ms a frame in all, waited
+/// for ~17 ms a frame by all threads (run 20261126-171246).
+///
+/// With the switch, the ranges left alone (kernel reads, changes of mapping)
+/// are noted in a list of their own ([`LEFT_ALONE`]) before anything else,
+/// the lock is taken shared, and the claims of the range's blocks that are
+/// guarded, known absent, aliased or being changed are waited for, in order,
+/// as a fault does. A refresh that would guard a block looks at the list
+/// again once it holds the block's claim ([`protect_claimed`]): either it
+/// sees the range, or the range's writer sees its claim and waits for it
+/// (both are sequentially consistent). Where a range holds blocks that were
+/// absent and turned out to be other memory ([`Guards::foreign`]), or (a
+/// kernel read) blocks guarded with their pages' other views, it is done
+/// with the lock alone, as before.
+pub(crate) fn port_stream() -> bool {
+    #[cfg(test)]
+    if PORT_STREAM_IN_TEST.get() {
+        return true;
+    }
+    // Read here: the switch of renderer port #8.
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_STREAM").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Renderer port #8: ranges of blocks (first, past the last) the kernel
+/// writes now, and ranges the runtime has unmapped in a change not yet done,
+/// as [`Guards::kernel`] and [`Guards::changing`] are with the lock alone;
+/// and how many there are (sequentially consistent: see [`port_stream`]).
+static LEFT_ALONE: Mutex<[Vec<(usize, usize)>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+static LEFT_ALONE_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const LA_KERNEL: usize = 0;
+const LA_CHANGING: usize = 1;
+
+/// The most blocks a range of renderer port #8 claims (4 GiB); past that,
+/// the lock alone, as before.
+const STREAM_MOST: usize = 1 << 16;
+
+fn left_alone_add(kind: usize, first: usize, last: usize) {
+    if first >= last {
+        return;
+    }
+    let mut lists = LEFT_ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let list = &mut lists[kind];
+    // (A change of mapping unmaps its views one after the other.)
+    if kind == LA_CHANGING
+        && let Some(before) = list.last_mut()
+        && before.1 == first
+    {
+        before.1 = last;
+        return;
+    }
+    list.push((first, last));
+    LEFT_ALONE_N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn left_alone_remove(kind: usize, first: usize, last: usize) {
+    let mut lists = LEFT_ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let list = &mut lists[kind];
+    if let Some(i) = list.iter().position(|&r| r == (first, last)) {
+        list.swap_remove(i);
+        LEFT_ALONE_N.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn left_alone_clear(kind: usize) {
+    let mut lists = LEFT_ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    let n = lists[kind].len();
+    lists[kind].clear();
+    LEFT_ALONE_N.fetch_sub(n, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether `block` is in a range of [`LEFT_ALONE`].
+fn left_alone_listed(block: usize) -> bool {
+    if LEFT_ALONE_N.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        return false;
+    }
+    let lists = LEFT_ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    lists.iter().flatten().any(|&(first, last)| (first..last).contains(&block))
+}
+
+/// Renderer port #8's counts since the last line: kernel reads opened with
+/// the lock shared and alone, views mapped, views unmapped, writes of ours.
+static PORT8: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+const P8_KERNEL: usize = 0;
+const P8_MAPPED: usize = 2;
+const P8_UNMAPPED: usize = 4;
+const P8_WRITING: usize = 6;
+
+/// Counts one of `what` (+1: done with the lock alone).
+fn port8_count(what: usize, alone: bool) {
+    PORT8[what + usize::from(alone)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The claims of the blocks of `[first, last)` whose state anyone may be
+/// changing: guarded (or about to be), known absent, aliased, or claimed
+/// now. Waited for in order; the caller holds the guards shared and no
+/// claim.
+fn stream_claims(g: &Guards, first: usize, last: usize) -> Claims {
+    let mut blocks = Vec::new();
+    for word in first / 64..last.div_ceil(64) {
+        let w = (g.protected.word(word) | g.absent.word(word) | g.aliased.word(word) | PROTECTED.word(word) | BUSY.word(word))
+            & in_word(word * 64, first, last);
+        blocks.extend(BitsOf(w).map(|bit| word * 64 + bit));
+    }
+    Claims::wait_for(&blocks)
+}
+
+/// Renderer port #8 for a kernel read or a write of ours into `[start, end)`
+/// (blocks `[first, last)`): its guarded blocks opened with the lock shared,
+/// and with `forget_absent` its blocks known absent forgotten. `None` if it
+/// is to be done with the lock alone: blocks guarded with other views of
+/// their pages (opening one opens those), or other memory once absent.
+fn stream_open(first: usize, last: usize, start: usize, end: usize, forget_absent: bool) -> Option<usize> {
+    let g = guards_timed_shared();
+    if g.foreign.range(first..last).next().is_some() {
+        return None;
+    }
+    let claims = stream_claims(&g, first, last);
+    if g.aliased.range(first..last).next().is_some() {
+        return None;
+    }
+    let _ = (start, end);
+    let blocks: Vec<usize> = claims.0.iter().copied().filter(|&block| g.protected.contains(block)).collect();
+    unguard(&g, &blocks);
+    if forget_absent {
+        for &block in &claims.0 {
+            g.absent.remove(block);
+            if g.held.remove(block) {
+                PUBLISHED.clear(block);
+            }
+        }
+    }
+    Some(blocks.len())
+}
+
 /// With renderer port #6: whether a submission's look at which refreshes
 /// copy nothing (`Shadow::nothing_new`, before the threads are woken for the
 /// others) is made on the threads beside the submitting one, as it already
@@ -1532,6 +1675,8 @@ thread_local! {
     pub(crate) static HOT_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// [`port_guard`], for what this thread does.
     pub(crate) static PORT_GUARD_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`port_stream`], for what this thread does.
+    pub(crate) static PORT_STREAM_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The blocks a thread holding [`GUARDS`] shared is changing the state of
@@ -1580,6 +1725,13 @@ impl Claims {
 
     fn none() -> Claims {
         Claims(Vec::new())
+    }
+
+    /// Lets go of the claim got last.
+    fn let_go_last(&mut self) {
+        if let Some(block) = self.0.pop() {
+            BUSY.clear(block);
+        }
     }
 
     fn holds(&self, block: usize) -> bool {
@@ -2166,7 +2318,8 @@ pub(crate) fn asks() -> [u64; 13] {
 }
 
 /// The guards' lock, the wait for it counted.
-fn guards_timed() -> std::sync::RwLockWriteGuard<'static, Guards> {
+#[track_caller]
+fn guards_timed() -> GuardsAlone {
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     let g = guards();
@@ -2397,7 +2550,7 @@ impl Opened {
 
 impl Guards {
     fn left_alone(&self, block: usize) -> bool {
-        self.kernel.iter().chain(&self.changing).any(|&(first, last)| (first..last).contains(&block))
+        self.kernel.iter().chain(&self.changing).any(|&(first, last)| (first..last).contains(&block)) || left_alone_listed(block)
     }
 
     /// Whether `block` is left open for now: the title has just written it.
@@ -2456,12 +2609,127 @@ static GUARDS: RwLock<Guards> = RwLock::new(Guards {
     opened: Mutex::new(std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new())),
 });
 
-/// The guards, alone.
-fn guards() -> std::sync::RwLockWriteGuard<'static, Guards> {
-    if let Ok(g) = GUARDS.try_write() {
-        return g;
+/// The guards held alone: in diagnostics builds, with the place that took
+/// them and since when, booked when they are let go ([`holds_line`]).
+#[cfg(not(feature = "diagnostics"))]
+type GuardsAlone = std::sync::RwLockWriteGuard<'static, Guards>;
+
+#[cfg(feature = "diagnostics")]
+struct GuardsAlone {
+    g: std::sync::RwLockWriteGuard<'static, Guards>,
+    at: &'static std::panic::Location<'static>,
+    since: std::time::Instant,
+}
+
+#[cfg(feature = "diagnostics")]
+impl std::ops::Deref for GuardsAlone {
+    type Target = Guards;
+    fn deref(&self) -> &Guards {
+        &self.g
     }
-    waited(3, || GUARDS.write().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[cfg(feature = "diagnostics")]
+impl std::ops::DerefMut for GuardsAlone {
+    fn deref_mut(&mut self) -> &mut Guards {
+        &mut self.g
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for GuardsAlone {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // (No lock and nothing allocated: faults of the title's come here.)
+        let ns = self.since.elapsed().as_nanos() as u64;
+        let line = (self.at.line() as usize).min(HOLD_LINES - 1);
+        HOLDS[0][line].fetch_add(1, Relaxed);
+        HOLDS[1][line].fetch_add(ns, Relaxed);
+        HOLDS[2][line].fetch_max(ns, Relaxed);
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+const HOLD_LINES: usize = 1 << 13;
+
+/// By the line of `watch.rs` that took the guards alone: how often, ns held
+/// in all, the longest hold.
+#[cfg(feature = "diagnostics")]
+static HOLDS: [[std::sync::atomic::AtomicU64; HOLD_LINES]; 3] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; HOLD_LINES] }; 3];
+
+/// The guards held alone and the waits for them, per frame, for the log: the
+/// five places that held them longest in all.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn holds_line(frames: f64) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut by: Vec<(usize, [u64; 3])> = (0..HOLD_LINES)
+        .filter(|&line| HOLDS[0][line].load(Relaxed) != 0)
+        .map(|line| (line, [0, 1, 2].map(|i| HOLDS[i][line].swap(0, Relaxed))))
+        .collect();
+    by.sort_unstable_by_key(|(_, h)| std::cmp::Reverse(h[1]));
+    let all: u64 = by.iter().map(|(_, h)| h[1]).sum();
+    let places: Vec<String> = by
+        .iter()
+        .take(5)
+        .map(|(line, h)| format!("watch.rs:{line} {:.1}x {:.2} ms (longest {:.2})", h[0] as f64 / frames, h[1] as f64 / 1e6 / frames, h[2] as f64 / 1e6))
+        .collect();
+    let [n_alone, ns_alone, n_shared, ns_shared] = [0, 1, 2, 3].map(|i| GUARD_WAITS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
+    let p8: Vec<f64> = PORT8.iter().map(|c| c.swap(0, Relaxed) as f64 / frames).collect();
+    format!(
+        "the guards' lock per frame: held alone {:.2} ms in all, by {}; waited for alone {:.0}x {:.2} ms, shared {:.0}x {:.2} ms; \
+         renderer port 8 (VICTORY_PORT_STREAM={}), shared / alone: kernel reads {:.0} / {:.0}, views mapped {:.0} / {:.0}, \
+         unmapped {:.0} / {:.0}, writes of ours {:.0} / {:.0}",
+        all as f64 / 1e6 / frames,
+        if places.is_empty() { "nobody".to_owned() } else { places.join(", ") },
+        n_alone,
+        ns_alone / 1e6,
+        n_shared,
+        ns_shared / 1e6,
+        u8::from(port_stream()),
+        p8[0],
+        p8[1],
+        p8[2],
+        p8[3],
+        p8[4],
+        p8[5],
+        p8[6],
+        p8[7],
+    )
+}
+
+/// Waits for the guards when they were not free: alone (how many, ns),
+/// shared (how many, ns).
+#[cfg(feature = "diagnostics")]
+static GUARD_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[cfg(feature = "diagnostics")]
+fn guard_waited<T>(shared: bool, f: impl FnOnce() -> T) -> T {
+    let began = std::time::Instant::now();
+    let got = waited(3, f);
+    let i = if shared { 2 } else { 0 };
+    GUARD_WAITS[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    GUARD_WAITS[i + 1].fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    got
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn guard_waited<T>(_: bool, f: impl FnOnce() -> T) -> T {
+    waited(3, f)
+}
+
+/// The guards, alone.
+#[track_caller]
+fn guards() -> GuardsAlone {
+    #[cfg(feature = "diagnostics")]
+    let at = std::panic::Location::caller();
+    let g = match GUARDS.try_write() {
+        Ok(g) => g,
+        Err(_) => guard_waited(false, || GUARDS.write().unwrap_or_else(|e| e.into_inner())),
+    };
+    #[cfg(feature = "diagnostics")]
+    let g = GuardsAlone { g, at, since: std::time::Instant::now() };
+    g
 }
 
 /// The guards, shared (renderer port #6): what changes a block's state holds
@@ -2470,7 +2738,7 @@ fn guards_shared() -> std::sync::RwLockReadGuard<'static, Guards> {
     if let Ok(g) = GUARDS.try_read() {
         return g;
     }
-    waited(3, || GUARDS.read().unwrap_or_else(|e| e.into_inner()))
+    guard_waited(true, || GUARDS.read().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// The 4 KiB pages of title memory that what shaders wrote was put into,
@@ -2886,7 +3154,15 @@ fn protect_claimed(g: &Guards, from: usize, to: usize) {
     let mut claims = Claims::none();
     let mut start = None;
     for block in from..to {
-        if claims.try_one(block) {
+        // Renderer port #8: a range left alone may have been noted since the
+        // block was looked at; with its claim held, either that is seen here
+        // or the range's writer waits for the claim.
+        if claims.try_one(block)
+            && (!g.left_alone(block) || {
+                claims.let_go_last();
+                false
+            })
+        {
             start.get_or_insert(block);
         } else if let Some(s) = start.take() {
             protect_run(g, s, block, &mut claims);
@@ -3223,6 +3499,20 @@ pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
+        if port_stream() && last - at / BLOCK <= STREAM_MOST {
+            let opened = stream_open(at / BLOCK, last, at, at.saturating_add(len), false);
+            port8_count(P8_WRITING, opened.is_none());
+            if let Some(opened) = opened {
+                #[cfg(feature = "diagnostics")]
+                {
+                    tally(6, opened as u64);
+                    crate::faultbook::note(crate::faultbook::What::Ours, at / BLOCK, last, opened as u64);
+                }
+                let _ = opened;
+                crate::descriptor::host::remapped(at, len);
+                return;
+            }
+        }
         let g = guards_timed();
         let opened = open(&g, at, at.saturating_add(len));
         #[cfg(feature = "diagnostics")]
@@ -3238,7 +3528,7 @@ pub fn writing(at: usize, len: usize) {
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
 /// is dropped ([`kernel_writing`]).
-pub struct KernelWrite(usize, usize);
+pub struct KernelWrite(usize, usize, bool);
 
 /// The runtime is about to have the kernel write title memory
 /// `[at, at + len)` (a file read): its guarded blocks are opened, as by
@@ -3248,6 +3538,25 @@ pub struct KernelWrite(usize, usize);
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    if port_stream() && len != 0 && last - first <= STREAM_MOST {
+        // Noted before anything is looked at ([`port_stream`]).
+        left_alone_add(LA_KERNEL, first, last);
+        let shared = stream_open(first, last, at, at.saturating_add(len), true).is_some();
+        port8_count(P8_KERNEL, !shared);
+        if !shared {
+            let g = guards_timed();
+            open(&g, at, at.saturating_add(len));
+            let absent: Vec<usize> = g.absent.range(first..last).collect();
+            for block in absent {
+                g.absent.remove(block);
+                if g.held.remove(block) {
+                    PUBLISHED.clear(block);
+                }
+            }
+        }
+        crate::descriptor::host::remapped(at, len);
+        return KernelWrite(first, last, true);
+    }
     {
         let mut g = guards_timed();
         open(&g, at, at.saturating_add(len));
@@ -3264,12 +3573,17 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         }
     }
     crate::descriptor::host::remapped(at, len);
-    KernelWrite(first, if len == 0 { first } else { last })
+    KernelWrite(first, if len == 0 { first } else { last }, false)
 }
 
 impl Drop for KernelWrite {
     fn drop(&mut self) {
         if self.0 == self.1 {
+            return;
+        }
+        if self.2 {
+            // Renderer port #8: the list alone, no lock of the guards'.
+            left_alone_remove(LA_KERNEL, self.0, self.1);
             return;
         }
         let mut g = guards();
@@ -3404,7 +3718,11 @@ pub fn title_memory_splitting(at: usize, len: usize) {
         open(&g, other, other + BLOCK);
         if CHANGING.get().0 {
             CHANGING.set((true, true));
-            g.changing.push((other / BLOCK, other / BLOCK + 1));
+            if port_stream() {
+                left_alone_add(LA_CHANGING, other / BLOCK, other / BLOCK + 1);
+            } else {
+                g.changing.push((other / BLOCK, other / BLOCK + 1));
+            }
         }
     }
 }
@@ -3432,7 +3750,11 @@ impl Drop for Remapping {
     fn drop(&mut self) {
         // The change is done: what is there now may be guarded.
         if CHANGING.replace((false, false)).1 {
-            guards().changing.clear();
+            if port_stream() {
+                left_alone_clear(LA_CHANGING);
+            } else {
+                guards().changing.clear();
+            }
         }
         CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
@@ -3623,6 +3945,34 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    if port_stream() && last - first <= STREAM_MOST {
+        title_memory_changing(at, len);
+        {
+            let g = guards_timed_shared();
+            if g.foreign.range(first..last).next().is_none() {
+                let claims = stream_claims(&g, first, last);
+                // As below: what is known of the range forgotten (its
+                // aliases too, so that the opening opens it alone).
+                for &block in &claims.0 {
+                    g.absent.remove(block);
+                    if g.held.remove(block) {
+                        PUBLISHED.clear(block);
+                    }
+                    g.aliased.remove(block);
+                }
+                let blocks: Vec<usize> = claims.0.iter().copied().filter(|&block| g.protected.contains(block)).collect();
+                unguard(&g, &blocks);
+                port8_count(P8_MAPPED, false);
+                return;
+            }
+        }
+        port8_count(P8_MAPPED, true);
+        let mut g = guards();
+        title_memory_forget(&mut g, at, len);
+        open(&g, at, at.saturating_add(len));
+        return;
+    }
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
 
@@ -3634,6 +3984,46 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    if port_stream() && last - first <= STREAM_MOST {
+        title_memory_changing(at, len);
+        // Noted before anything is looked at ([`port_stream`]).
+        if CHANGING.get().0 && len != 0 {
+            CHANGING.set((true, true));
+            left_alone_add(LA_CHANGING, first, last);
+        }
+        {
+            let g = guards_timed_shared();
+            if g.foreign.range(first..last).next().is_none() {
+                let claims = stream_claims(&g, first, last);
+                for &block in &claims.0 {
+                    g.absent.remove(block);
+                    if g.held.remove(block) {
+                        PUBLISHED.clear(block);
+                    }
+                    g.aliased.remove(block);
+                    if g.protected.remove(block) {
+                        g.clean.remove(block);
+                        PUBLISHED.clear(block);
+                        PROTECTED.clear(block);
+                    }
+                }
+                port8_count(P8_UNMAPPED, false);
+                return;
+            }
+        }
+        port8_count(P8_UNMAPPED, true);
+        let mut g = guards();
+        title_memory_forget(&mut g, at, len);
+        let blocks: Vec<usize> = g.protected.range(first..last).collect();
+        for block in blocks {
+            g.protected.remove(block);
+            g.clean.remove(block);
+            PUBLISHED.clear(block);
+            PROTECTED.clear(block);
+        }
+        return;
+    }
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
         CHANGING.set((true, true));
@@ -3725,7 +4115,16 @@ fn forget_views(first: usize, last: usize) {
 
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
-fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'static, Guards> {
+#[track_caller]
+fn title_memory_changed(at: usize, len: usize) -> GuardsAlone {
+    title_memory_changing(at, len);
+    let mut g = guards();
+    title_memory_forget(&mut g, at, len);
+    g
+}
+
+/// [`title_memory_changed`]'s telling, which takes no lock of the guards'.
+fn title_memory_changing(at: usize, len: usize) {
     // A placed texture there arrives, goes or changes with no descriptor
     // written.
     crate::descriptor::host::remapped(at, len);
@@ -3733,7 +4132,10 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     crate::inplace::views_gone(at, len);
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
-    let mut g = guards();
+}
+
+/// [`title_memory_changed`]'s forgetting, with the lock alone.
+fn title_memory_forget(g: &mut Guards, at: usize, len: usize) {
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     let absent: Vec<usize> = g.absent.range(range.clone()).collect();
     for block in absent {
@@ -3750,7 +4152,6 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::RwLockWriteGuard<'s
     for block in aliased {
         g.aliased.remove(block);
     }
-    g
 }
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
@@ -4163,6 +4564,110 @@ mod tests {
         title_memory_unmapping(at, 2 * BLOCK);
         // SAFETY: our view.
         unsafe { UnmapViewOfFile(view) };
+    }
+
+    /// The same with renderer ports #6 and #8: the kernel read noted in a
+    /// list of its own and opened with the lock shared.
+    #[test]
+    fn a_refresh_leaves_open_what_the_kernel_is_writing_with_port_8() {
+        PORT_GUARD_IN_TEST.set(true);
+        PORT_STREAM_IN_TEST.set(true);
+        a_refresh_leaves_open_what_the_kernel_is_writing();
+    }
+
+    /// With renderer ports #6 and #8, refreshes on four threads guard the
+    /// blocks of a view over and over while kernel reads land in them: no
+    /// read is cut short (a block guarded under the kernel's write makes it
+    /// fail), and every read is told written at the next asking.
+    #[test]
+    fn no_kernel_read_meets_a_guard_with_port_8() {
+        use std::io::{Read, Seek, Write};
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile};
+        const BLOCKS: usize = 8;
+        // SAFETY: a pagefile section of eight blocks, mapped read-write.
+        let view = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (BLOCKS * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, BLOCKS * BLOCK)
+        };
+        let at = view.Value as usize;
+        assert_ne!(at, 0);
+        let mut file = tempfile::tempfile().unwrap();
+        let bytes: Vec<u8> = (0..3 * BLOCK).map(|i| (i * 7 + 1) as u8).collect();
+        file.write_all(&bytes).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let guarded = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let (stop, guarded) = (&stop, &guarded);
+                s.spawn(move || {
+                    PORT_GUARD_IN_TEST.set(true);
+                    PORT_STREAM_IN_TEST.set(true);
+                    let mut n = t;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        // Ranges of their own and overlapping ones.
+                        let first = n % BLOCKS;
+                        let last = (first + 1 + n % 3).min(BLOCKS);
+                        writes(at + first * BLOCK, at + last * BLOCK, true).expect("a view");
+                        if !writable(at + first * BLOCK) {
+                            guarded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        n += 1;
+                    }
+                });
+            }
+            PORT_GUARD_IN_TEST.set(true);
+            PORT_STREAM_IN_TEST.set(true);
+            for round in 0..300usize {
+                let first = round % (BLOCKS - 2);
+                let into = at + first * BLOCK + 100 + round % 1000;
+                let len = BLOCK + round * 4099 % BLOCK;
+                let writing = kernel_writing(into, len);
+                let asked = writes(at, at + BLOCKS * BLOCK, true).expect("a view").0;
+                file.seek(std::io::SeekFrom::Start((round % BLOCK) as u64)).unwrap();
+                // SAFETY: bytes of our view, which nothing else reads or writes.
+                let dst = unsafe { std::slice::from_raw_parts_mut(into as *mut u8, len) };
+                let n = file.read(dst).expect("the kernel's write lands");
+                assert_eq!(n, len, "round {round}: the kernel's read was cut short");
+                assert_eq!(dst, &bytes[round % BLOCK..round % BLOCK + len]);
+                drop(writing);
+                // Told written to whoever asks next.
+                let (now, written) = writes(into, into + len, true).expect("a view");
+                let page = into / PAGE;
+                let number = written.iter().find(|w| w.0 == page).map_or(0, |w| w.1);
+                assert!(number > asked && number <= now, "round {round}: the read is not told written ({number}, asked {asked})");
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert!(guarded.into_inner() > 0, "the refreshes guarded nothing");
+        assert!(LEFT_ALONE.lock().unwrap()[LA_KERNEL].iter().all(|&(first, _)| first < at / BLOCK || first >= at / BLOCK + BLOCKS));
+        title_memory_unmapping(at, BLOCKS * BLOCK);
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(view) };
+    }
+
+    /// [`what_is_left_alone_is_no_known_hole`] with renderer ports #6 and #8.
+    #[test]
+    fn what_is_left_alone_is_no_known_hole_with_port_8() {
+        PORT_GUARD_IN_TEST.set(true);
+        PORT_STREAM_IN_TEST.set(true);
+        what_is_left_alone_is_no_known_hole();
+    }
+
+    /// [`nothing_is_guarded_between_our_forgetting_it_and_its_unmapping`]
+    /// with renderer ports #6 and #8.
+    #[test]
+    fn nothing_is_guarded_between_our_forgetting_it_and_its_unmapping_with_port_8() {
+        PORT_GUARD_IN_TEST.set(true);
+        PORT_STREAM_IN_TEST.set(true);
+        nothing_is_guarded_between_our_forgetting_it_and_its_unmapping();
     }
 
     /// A hole the kernel is to write is no known hole meanwhile, nor is one
@@ -5260,6 +5765,16 @@ mod many_askers_tests {
         writes_to_views_are_not_lost::<3>(0, 2);
     }
 
+    /// With renderer port #8 too ([`super::port_stream`]): views mapped and
+    /// unmapped with the lock shared; in all threads, and in every other one.
+    #[test]
+    fn no_write_through_another_view_is_lost_with_port_8() {
+        writes_to_views_are_not_lost::<1>(0, 3);
+        writes_to_views_are_not_lost::<3>(0, 3);
+        writes_to_views_are_not_lost::<3>(0, 4);
+        writes_to_views_are_not_lost::<3>(50, 3);
+    }
+
     /// Resting blocks with port #6, hot ones resting longer.
     #[test]
     fn no_write_to_resting_views_is_lost_with_port_6() {
@@ -5285,7 +5800,8 @@ mod many_askers_tests {
     }
 
     /// `port`: 0, renderer port #6 off; 1, on in all threads; 2, on in every
-    /// other thread.
+    /// other thread; 3, ports #6 and #8 on in all threads; 4, port #6 on in
+    /// all, #8 in every other thread.
     fn writes_to_views_are_not_lost<const VIEWS: usize>(rest: u64, port: u8) {
         let rest = std::time::Duration::from_micros(rest);
         const PAGES: usize = 12;
@@ -5319,7 +5835,8 @@ mod many_askers_tests {
             if VIEWS > 1 {
                 s.spawn(move || {
                     super::REST_IN_TEST.set(rest);
-                    super::PORT_GUARD_IN_TEST.set(port == 1);
+                    super::PORT_GUARD_IN_TEST.set(port == 1 || port >= 3);
+                    super::PORT_STREAM_IN_TEST.set(port >= 3);
                     let mut last = [0u64; VIEWS];
                     for round in 0..300usize {
                         let (page, asked) = (round * 5 % PAGES, round % VIEWS);
@@ -5350,7 +5867,8 @@ mod many_askers_tests {
                 let (by_bits, past, title_beside) = (&by_bits, &past, &title_beside);
                 s.spawn(move || {
                     super::REST_IN_TEST.set(rest);
-                    super::PORT_GUARD_IN_TEST.set(port == 1 || port == 2 && t % 2 == 1);
+                    super::PORT_GUARD_IN_TEST.set(port == 1 || port == 2 && t % 2 == 1 || port >= 3);
+                    super::PORT_STREAM_IN_TEST.set(port == 3 || port == 4 && t % 2 == 1);
                     super::HOT_IN_TEST.set(if rest.is_zero() { 0 } else { 20 });
                     let mut last = [[0u64; PAGES]; VIEWS];
                     let mut seed = t as u64 * 7919 + 1;
